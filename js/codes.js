@@ -1,5 +1,5 @@
 /*
- * Fenix 5.2 blink-code table (see docs/fenix52-fault-codes.md for sources).
+ * Blink-code tables: Fenix 5.2 engine (see docs/fenix52-fault-codes.md), ECC, cruise control.
  */
 (function (root) {
   'use strict';
@@ -88,42 +88,80 @@
     '5-5-5': 'Misfire cylinder 5 – catalyst damaging',
   };
 
-  function describe(code) {
-    return FENIX52[code] || null;
+  // Climate control (ECC) and cruise control blink codes, from
+  // https://www.stonis-world.com/850_DTC.html
+  const ECC = {
+    "1-1-1": "No fault",
+    "1-2-1": "Outside temperature sensor shorted to ground",
+    "1-2-2": "Outside temperature sensor open circuit or shorted to 12 volts",
+    "1-2-3": "Driver’s side interior temperature sensor shorted to ground",
+    "1-2-4": "Driver’s side interior temperature sensor open circuit or shorted to 12 volts",
+    "1-2-5": "Passenger’s side interior temperature sensor shorted to ground(earth)",
+    "1-2-6": "Passenger’s side interior temperature sensor open circuit or shorted to 12 volts",
+    "1-3-1": "Driver’s side air duct temperature sensor shorted to ground(earth)",
+    "1-3-2": "Driver’s side air duct temperature sensor open circuit or shorted to 12 volts",
+    "1-3-3": "Passenger’s side air duct temperature sensor shorted to ground(earth)",
+    "1-3-4": "Passenger’s side air duct temperature sensor open circuit or shorted to 12 volts",
+    "1-3-5": "No signal from engine coolant temperature sensor",
+    "1-4-1": "Faulty signal from driver’s side temperature selector switch",
+    "1-4-3": "Faulty signal from passenger’s side temperature selector switch",
+    "1-4-5": "Faulty signal from function selector switch",
+    "1-5-1": "Signal from fan speed sensor missing or too high",
+    "1-5-2": "Signal from fan speed sensor shorted to earth",
+    "2-1-1": "Driver’s side damper motor position sensor open circuit or shorted to 12 volts",
+    "2-1-2": "Driver’s side damper motor position sensor shorted to earth",
+    "2-2-1": "Passenger’s side damper motor position sensor open circuit or shorted to 12 volts",
+    "2-2-2": "Passenger’s side damper motor position sensor shorted to earth",
+    "2-3-1": "Ventilation damper motor position sensor open circuit or shorted to 12 volts",
+    "2-3-2": "Ventilation damper motor position sensor shorted to earth",
+    "2-3-3": "Floor/defrost damper motor position sensor open circuit or shorted to 12 volts",
+    "2-3-4": "Floor/defrost damper motor position sensor shorted to earth",
+    "2-3-5": "Recirculation damper motor position sensor open circuit or shorted to 12 volts",
+    "2-3-6": "Recirculation damper motor position sensor shorted to earth",
+    "3-1-1": "Driver’s side damper motor shorted to earth or shorted to 12 volts",
+    "3-1-2": "Passenger’s side damper motor shorted to earth or shorted to 12 volts",
+    "3-1-3": "Ventilation damper motor shorted to earth or shorted to 12 volts",
+    "3-1-4": "Floor/defrost damper motor shorted to earth or shorted to 12 volts",
+    "3-1-5": "Recirculation damper motor shorted to earth or shorted to 12 volts",
+    "3-2-1": "Driver’s side damper motor active too long",
+    "3-2-2": "Passenger’s side damper motor active too long",
+    "3-2-3": "Ventilation damper motor active too long",
+    "3-2-4": "Floor/defrost damper motor active too long",
+    "3-2-5": "Recirculation damper motor active too long",
+    "4-1-1": "Blower fan seized or drawing excessive current",
+    "4-1-2": "Driver’s side interior temperature sensor inlet fan shorted to earth",
+    "4-1-3": "No control voltage at driver’s side interior temperature sensor inlet fan",
+    "4-1-4": "Driver’s side interior temperature sensor inlet fan seized",
+    "4-1-5": "Passenger’s side interior temperature sensor inlet fan shorted to earth",
+    "4-1-6": "No control voltage at passenger’s side interior temperature sensor inlet fan",
+    "4-1-7": "Passenger’s side interior temperature inlet fan seized",
+    "4-1-8": "No control signal to blower fan power stage",
+    "4-1-9": "Faulty diagnostic signal from blower fan power stage",
+    "4-2-0": "ECU fault in program memory",
+    "5-1-1": "Damper motor limit position self-adjustment not carried out"
+  };
+
+  const CRUISE = {
+    "1-1-1": "No faults detected",
+    "1-1-2": "Abnormal speed signal",
+    "1-2-2": "Speed has not exceeded 22mph or no speed signal (not a code to worry about)",
+    "2-1-1": "Control module malfunction",
+    "2-1-2": "Malfunction in the circuit to the vacuum pump or regulator"
+  };
+
+  /** Units that report blink codes, and where to find their diagnostic line. */
+  const UNITS = {
+    engine: { name: 'Engine (Fenix 5.2)', pins: 'OBD pin 3 / diag unit A socket 2', table: FENIX52, mode3: true },
+    ecc: { name: 'Climate control (ECC)', pins: 'OBD pin 6', table: ECC, mode3: false },
+    cruise: { name: 'Cruise control', pins: 'OBD pin 13', table: CRUISE, mode3: false },
+  };
+
+  function describe(code, unit) {
+    const u = UNITS[unit || 'engine'] || UNITS.engine;
+    return u.table[code] || null;
   }
 
-  function digitsOf(n) {
-    const s = String(n);
-    if (!/^[1-9]{3}$/.test(s)) return null;
-    return `${s[0]}-${s[1]}-${s[2]}`;
-  }
-
-  /**
-   * The mapping Fenix 5.2 serial DTC byte -> blink code is not documented.
-   * Offer the plausible encodings that hit a known code; all are guesses.
-   */
-  function guessFromRecord(rec) {
-    const out = [];
-    const b0 = rec[0];
-    const tryAdd = (how, code) => {
-      if (code && FENIX52[code] && !out.some((g) => g.code === code)) out.push({ how, code, text: FENIX52[code] });
-    };
-    if (b0 !== undefined) {
-      tryAdd(`byte ${b0.toString(16).toUpperCase().padStart(2, '0')} as decimal ${b0}`, digitsOf(b0));
-      // BCD in two bytes, e.g. 01 43 -> 143
-      if (rec.length > 1) {
-        const bcd = ((b0 & 0x0F) * 100) + ((rec[1] >> 4) * 10) + (rec[1] & 0x0F);
-        if ((b0 >> 4) === 0 && (rec[1] >> 4) <= 9 && (rec[1] & 0x0F) <= 9) tryAdd('first two bytes as BCD', digitsOf(bcd));
-      }
-      // nibbles: hi=digit1, lo=digit2/3 packed? (0x14 0x3x) – try hi/lo + next hi
-      if (rec.length > 1) tryAdd('nibbles of first bytes', digitsOf(`${b0 >> 4}${b0 & 0x0F}${rec[1] >> 4}`));
-      // two-byte big-endian decimal
-      if (rec.length > 1) tryAdd('first two bytes as 16-bit decimal', digitsOf((b0 << 8) | rec[1]));
-    }
-    return out;
-  }
-
-  const api = { FENIX52, describe, guessFromRecord };
+  const api = { FENIX52, ECC, CRUISE, UNITS, describe };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.V850Codes = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

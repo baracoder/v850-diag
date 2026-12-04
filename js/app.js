@@ -1,19 +1,19 @@
 /* UI glue. */
 (function () {
   'use strict';
+  const { hex, hexs } = window.V850KLine;
   const { WebSerialTransport } = window.V850Serial;
   const { WebUsbFtdiTransport } = window.V850UsbFtdi;
-  const { Kwp71Session, splitDtcRecords, describeIdBlocks, hex, hexs } = window.V850Kwp71;
+  const { D2Session, ECUS } = window.V850D2;
+  const { D2_DTC } = window.V850D2Codes;
   const { FlashReader } = window.V850Flash;
-  const { FENIX52, describe, guessFromRecord } = window.V850Codes;
+  const { UNITS, describe } = window.V850Codes;
   const { SimTransport } = window.V850Sim;
 
   const $ = (id) => document.getElementById(id);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const num = (id) => Number($(id).value);
-  const parseNum = (s) => { s = String(s).trim(); return /^0x/i.test(s) ? parseInt(s, 16) : /^[0-9a-f]+h$/i.test(s) ? parseInt(s, 16) : parseInt(s, 10); };
-  const parseList = (s) => String(s).split(/[\s,;]+/).filter(Boolean).map(parseNum).filter((n) => Number.isFinite(n));
 
   // ---------------------------------------------------------------- log
   const logLines = [];
@@ -52,10 +52,11 @@
 
   // ---------------------------------------------------------------- state
   let transport = null;
-  let session = null;
+  let session = null;   // D2Session while a unit is open
   let flash = null;
-  let busy = null; // 'kwp' | 'flash' | null
-  const results = { kwp: null, flash: null };
+  let busy = null;      // 'flash' | 'mode3' | 'd2' | null
+  let d2Stop = false;
+  const results = { flash: {}, mode3: null, d2: [] };
 
   function setStatus(text, cls) {
     const s = $('status');
@@ -69,22 +70,20 @@
   }
   function refreshButtons() {
     const have = !!transport;
-    const kwpOn = !!(session && session.connected);
-    $('btn-kwp-read').disabled = !have || !!busy || kwpOn;
-    $('btn-kwp-again').disabled = !kwpOn || busy === 'flash' || busy === 'kwp';
-    $('btn-kwp-stop').disabled = !(kwpOn || busy === 'kwp');
-    $('btn-flash-all').disabled = !have || !!busy || kwpOn;
-    $('btn-flash-one').disabled = !have || !!busy || kwpOn;
+    const idle = have && !busy;
+    $('btn-flash-all').disabled = !idle;
+    $('btn-flash-one').disabled = !idle;
     $('btn-flash-stop').disabled = busy !== 'flash';
-    $('btn-mode3').disabled = !have || !!busy || kwpOn;
-    $('btn-usb').disabled = !!busy || kwpOn || !('usb' in navigator);
+    $('btn-mode3').disabled = !idle;
+    $('btn-d2-scan').disabled = !idle;
+    $('btn-d2-stop').disabled = busy !== 'd2';
+    $('btn-usb').disabled = !!busy || !('usb' in navigator);
+    $('btn-port').disabled = !!busy;
+    $('btn-sim').disabled = !!busy;
     $('btn-release').hidden = !have;
-    $('btn-port').disabled = !!busy || kwpOn;
-    $('btn-sim').disabled = !!busy || kwpOn;
     if (!have) setStatus('No adapter');
-    else if (kwpOn) setStatus('ECU session active', 'ok');
-    else if (busy) setStatus(busy === 'kwp' ? 'Talking to ECU…' : busy === 'mode3' ? 'Component test…' : 'Reading blink codes…', 'busy');
-    else setStatus(transport instanceof SimTransport ? 'Simulator ready' : 'Adapter ready', transport instanceof SimTransport ? 'sim' : '');
+    else if (busy) setStatus({ d2: 'Reading D2 units…', mode3: 'Component test…', flash: 'Reading blink codes…' }[busy], 'busy');
+    else setStatus(transport instanceof SimTransport ? 'Simulator ready' : 'Adapter ready', transport instanceof SimTransport ? 'sim' : 'ok');
   }
 
   // ---------------------------------------------------------------- adapter
@@ -102,13 +101,13 @@
   let wakeLock = null;
   async function keepAwake(on) {
     try {
-      if (on && !wakeLock && navigator.wakeLock) {
+      if (on && !wakeLock && navigator.wakeLock && document.visibilityState === 'visible') {
         wakeLock = await navigator.wakeLock.request('screen');
         wakeLock.addEventListener('release', () => { wakeLock = null; });
       } else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
     } catch (_) { /* not fatal */ }
   }
-  setInterval(() => keepAwake(!!busy || !!(session && session.connected)), 1000);
+  setInterval(() => keepAwake(!!busy), 1000);
 
   async function dropTransport() {
     if (session) { try { await session.disconnect(); } catch (_) {} session = null; }
@@ -116,14 +115,23 @@
     transport = null;
     $('port-name').textContent = '';
   }
+  function lostAdapter() {
+    log('error', 'adapter unplugged');
+    d2Stop = true;
+    if (flash) flash.abort = true;
+    if (session) session.connected = false;
+    transport = null; session = null; busy = null;
+    $('port-name').textContent = '';
+    setState('adapter-state', 'Adapter unplugged.', 'bad');
+    refreshButtons();
+  }
 
   $('btn-port').onclick = async () => {
     try {
       const port = await navigator.serial.requestPort({});
       await dropTransport();
       transport = new WebSerialTransport(port, log);
-      const info = port.getInfo();
-      const ftdi = info.usbVendorId === 0x0403;
+      const ftdi = port.getInfo().usbVendorId === 0x0403;
       $('port-name').textContent = `${transport.name}${ftdi ? ' – FTDI' : ''}`;
       log('info', `selected ${transport.name}${ftdi ? ' (FTDI)' : ''}`);
       setState('adapter-state', '');
@@ -153,10 +161,8 @@
         if (!isAndroid) {
           hint = e.name === 'SecurityError' || /access/i.test(e.message)
             ? ' The browser has no permission for the USB device node (Linux: needs a udev rule).'
-            : /claim/i.test(e.message)
-              ? ' The OS serial driver (ftdi_sio) owns the chip.'
-              : '';
-          hint += ' On desktop, use the Web Serial button instead (WebUSB is meant for Android). See docs/volvo850-diagnostic-access.md for testing WebUSB on Linux.';
+            : /claim/i.test(e.message) ? ' The OS serial driver (ftdi_sio) owns the chip.' : '';
+          hint += ' On desktop, use the Web Serial button instead (WebUSB is meant for Android).';
         }
         setState('adapter-state', `WebUSB could not open the adapter: ${e.name}: ${e.message}.${hint}`, 'bad');
       }
@@ -165,179 +171,26 @@
   };
 
   if ('usb' in navigator) {
-    navigator.usb.addEventListener('disconnect', (e) => {
-      if (transport && transport.dev === e.device) {
-        log('error', 'adapter unplugged');
-        if (session) session.connected = false;
-        transport = null; session = null; busy = null;
-        $('port-name').textContent = '';
-        refreshButtons();
-      }
-    });
+    navigator.usb.addEventListener('disconnect', (e) => { if (transport && transport.dev === e.device) lostAdapter(); });
+  }
+  if ('serial' in navigator) {
+    navigator.serial.addEventListener('disconnect', (e) => { if (transport && transport.port === e.target) lostAdapter(); });
   }
 
   $('btn-sim').onclick = async () => {
     await dropTransport();
     transport = new SimTransport({
-      address: parseNum($('sim-addr').value),
-      baud: parseNum($('sim-baud').value),
       flashCodes: $('sim-codes').value.split(/[\s,;]+/).filter((c) => /^\d-\d-\d$/.test(c)),
       echo: $('sim-echo').value === '1',
       log,
     });
-    $('port-name').textContent = 'Simulated adapter + ECU';
+    $('port-name').textContent = 'Simulated adapter + car';
     log('info', 'simulator selected');
+    setState('adapter-state', '');
     refreshButtons();
   };
 
   $('btn-release').onclick = async () => { await dropTransport(); refreshButtons(); };
-
-  if ('serial' in navigator) {
-    navigator.serial.addEventListener('disconnect', (e) => {
-      if (transport && transport.port === e.target) {
-        log('error', 'adapter unplugged');
-        if (session) session.connected = false;
-        transport = null; session = null; busy = null;
-        $('port-name').textContent = '';
-        refreshButtons();
-      }
-    });
-  }
-
-  document.querySelectorAll('code.copy').forEach((c) => {
-    c.title = 'click to copy';
-    c.onclick = () => navigator.clipboard && navigator.clipboard.writeText(c.textContent);
-  });
-
-  // ---------------------------------------------------------------- KWP71
-  function kwpOptions() {
-    return {
-      echo: $('opt-echo').value,
-      kb2ComplementDelayMs: num('opt-kb2'),
-      interByteTimeoutMs: num('opt-ibt'),
-      keepAliveMs: num('opt-ka'),
-    };
-  }
-
-  function candidates() {
-    const addr = parseNum($('kwp-addr').value);
-    const sel = $('kwp-baud').value;
-    if (sel !== 'scan') return [{ addr, baud: Number(sel) }];
-    const addrs = [...new Set([addr, ...parseList($('opt-addrs').value)])].filter((a) => a >= 0 && a <= 0xFF);
-    const bauds = parseList($('opt-bauds').value).filter((b) => b >= 300 && b <= 115200);
-    const list = [];
-    const last = JSON.parse(localStorage.getItem('v850.lastGood') || 'null');
-    if (last) list.push(last);
-    for (const a of addrs) for (const b of bauds) if (!list.some((c) => c.addr === a && c.baud === b)) list.push({ addr: a, baud: b });
-    return list;
-  }
-
-  $('btn-kwp-read').onclick = async () => {
-    busy = 'kwp';
-    refreshButtons();
-    $('kwp-result').innerHTML = '';
-    const list = candidates();
-    let ok = null;
-    let stop = false;
-    stopKwpScan = () => { stop = true; };
-    for (let i = 0; i < list.length && !stop; i++) {
-      const c = list[i];
-      for (let attempt = 0; attempt < 2 && !stop; attempt++) {
-        setState('kwp-state', `Waking ECU at address ${hex(c.addr)} @ ${c.baud} baud (${i + 1}/${list.length})…`, 'busy');
-        log('info', `--- try address ${hex(c.addr)} @ ${c.baud} baud`);
-        session = new Kwp71Session(transport, log, kwpOptions());
-        session.onDisconnect = (e) => { setState('kwp-state', `Session lost: ${e.message}`, 'bad'); refreshButtons(); };
-        try {
-          const r = await session.connect(c.addr, c.baud);
-          ok = { c, r };
-          break;
-        } catch (e) {
-          log('warn', e.message);
-          session = null;
-          if (e.code === 'NOSYNC' || e.code === 'BADSYNC' || e.code === 'ECHO') {
-            if (e.code === 'ECHO') { setState('kwp-state', e.message, 'bad'); stop = true; }
-            break; // next candidate
-          }
-          // ECU answered but the exchange broke – retry same parameters once
-          await sleep(2500);
-        }
-      }
-      if (ok) break;
-      if (!stop && i < list.length - 1) await sleep(2500); // let the ECU return to idle
-    }
-    stopKwpScan = null;
-    if (!ok) {
-      busy = null;
-      if (!stop || $('kwp-state').textContent.startsWith('Waking')) {
-        setState('kwp-state', 'No KWP71 answer. Check the pin selector (3), ignition, and the log. Blink codes (2) still work.', 'bad');
-      }
-      refreshButtons();
-      return;
-    }
-    localStorage.setItem('v850.lastGood', JSON.stringify(ok.c));
-    $('kwp-addr').value = `0x${hex(ok.c.addr)}`;
-    setState('kwp-state', `Connected: address ${hex(ok.c.addr)} @ ${ok.c.baud} baud, key bytes ${hexs(ok.r.keyBytes)}`, 'ok');
-    results.kwp = { addr: ok.c.addr, baud: ok.c.baud, keyBytes: ok.r.keyBytes, ids: describeIdBlocks(ok.r.idBlocks), records: null };
-    busy = null;
-    refreshButtons();
-    await readDtcs();
-  };
-
-  let stopKwpScan = null;
-
-  async function readDtcs() {
-    if (!session || !session.connected) return;
-    busy = 'kwp';
-    refreshButtons();
-    try {
-      const d = await session.readDtcs();
-      const records = d.nak ? null : splitDtcRecords(d.bytes, num('opt-rec'));
-      results.kwp.records = records;
-      results.kwp.nak = d.nak;
-      results.kwp.rawBytes = d.bytes;
-      log('info', d.nak ? 'ECU refused the DTC request (NAK)' : `DTC payload: ${hexs(d.bytes) || '(empty)'}`);
-    } catch (e) {
-      setState('kwp-state', `Reading faults failed: ${e.message}`, 'bad');
-    }
-    busy = null;
-    renderKwp();
-    renderReport();
-    refreshButtons();
-  }
-
-  $('btn-kwp-again').onclick = readDtcs;
-  $('btn-kwp-stop').onclick = async () => {
-    if (stopKwpScan) stopKwpScan();
-    if (session) { await session.disconnect(); session = null; }
-    setState('kwp-state', 'Disconnected (the ECU drops the session after ~1 s of silence).');
-    refreshButtons();
-  };
-
-  function renderKwp() {
-    const k = results.kwp;
-    if (!k) { $('kwp-result').innerHTML = ''; return; }
-    let h = '<dl class="kv">';
-    h += `<dt>Address / baud</dt><dd>${hex(k.addr)} @ ${k.baud}</dd>`;
-    h += `<dt>Key bytes</dt><dd>${hexs(k.keyBytes)}</dd>`;
-    k.ids.forEach((b, i) => { h += `<dt>ID block ${i + 1}</dt><dd>${b.ascii ? `"${esc(b.ascii)}"` : esc(b.hex)}</dd>`; });
-    h += '</dl>';
-    if (k.nak) h += '<div class="badbox">The ECU answered NAK to "read faults" (0x07). Use the blink-code reader instead.</div>';
-    else if (k.records && !k.records.length) h += '<div class="okbox"><b>No stored fault codes</b> (ECU sent 00).</div>';
-    else if (k.records) {
-      h += `<table class="codes"><thead><tr><th>#</th><th>Raw record</th><th>Possible meaning (encoding unconfirmed)</th></tr></thead><tbody>`;
-      k.records.forEach((r, i) => {
-        const g = guessFromRecord(r);
-        const guess = g.length
-          ? g.map((x) => `<div><b>${x.code}</b> ${esc(x.text)} <span class="guess">(${esc(x.how)})</span></div>`).join('')
-          : '<span class="guess">no match. Note the raw bytes and compare with the blink codes.</span>';
-        h += `<tr><td>${i + 1}</td><td><code>${hexs(r)}</code></td><td>${guess}</td></tr>`;
-      });
-      h += '</tbody></table>';
-      h += `<p class="hint" style="margin-top:.6rem">${k.records.length} record(s). Fenix 5.2's serial fault numbering isn't documented publicly, so the
-        meanings above are guesses. Read the blink codes (2) too to confirm them.</p>`;
-    }
-    $('kwp-result').innerHTML = h;
-  }
 
   // ---------------------------------------------------------------- blink codes
   let timelineStart = 0;
@@ -359,12 +212,7 @@
   }
 
   function flashOptions() {
-    return {
-      pressMs: num('opt-press'),
-      digitGapMs: num('opt-gap'),
-      endGapMs: num('opt-end'),
-      mergeMs: num('opt-merge'),
-    };
+    return { pressMs: num('opt-press'), digitGapMs: num('opt-gap'), endGapMs: num('opt-end'), mergeMs: num('opt-merge') };
   }
 
   let liveTimer = null;
@@ -385,10 +233,9 @@
     busy = 'flash';
     refreshButtons();
     flash = new FlashReader(transport, log, flashOptions());
-    flash.onFlash = (t) => { ledBlink(); timelineAdd(t); log('info', 'flash'); };
+    flash.onFlash = (t) => { ledBlink(); timelineAdd(t); };
     flash.onLevel = (low) => {
-      const led = $('led');
-      led.classList.toggle('unknown', low === null);
+      $('led').classList.toggle('unknown', low === null);
       if (low) ledBlink();
     };
     const mode = await flash.start($('flash-mode').value);
@@ -403,26 +250,30 @@
     refreshButtons();
   }
 
-  function addFlashResult(r) {
-    results.flash = results.flash || [];
-    if (r.code) results.flash.push(r.code);
+  const curUnit = () => $('flash-unit').value;
+  function addFlashCode(unit, code) {
+    const list = results.flash[unit] = results.flash[unit] || [];
+    if (!list.includes(code)) list.push(code);
     renderFlash();
     renderReport();
   }
   function renderFlash() {
-    const list = results.flash || [];
+    const unit = curUnit();
+    const list = results.flash[unit] || [];
     if (!list.length) { $('flash-result').innerHTML = ''; return; }
     if (list.length === 1 && list[0] === '1-1-1') {
-      $('flash-result').innerHTML = '<div class="okbox"><b>1-1-1</b>: no stored faults.</div>';
+      $('flash-result').innerHTML = `<div class="okbox"><b>1-1-1</b>: no stored faults (${esc(UNITS[unit].name)}).</div>`;
       return;
     }
     let h = '<table class="codes"><thead><tr><th>Code</th><th>Meaning</th></tr></thead><tbody>';
-    for (const c of list) h += `<tr><td>${c}</td><td>${esc(describe(c) || 'unknown code (re-read to make sure)')}</td></tr>`;
+    for (const c of list) h += `<tr><td>${c}</td><td>${esc(describe(c, unit) || 'unknown code (re-read to make sure)')}</td></tr>`;
     $('flash-result').innerHTML = h + '</tbody></table>';
   }
+  $('flash-unit').onchange = () => { renderFlash(); setState('flash-state', `Set the pin selector to ${UNITS[curUnit()].pins}.`); };
 
   $('btn-flash-all').onclick = async () => {
-    results.flash = [];
+    const unit = curUnit();
+    results.flash[unit] = [];
     renderFlash();
     try {
       await flashBegin();
@@ -430,7 +281,7 @@
         timelineAdd(performance.now(), 'press');
         if (r.code) {
           setState('flash-state', `Code ${i + 1}: ${r.code}. Pressing again…`, 'busy');
-          if (!results.flash.includes(r.code)) addFlashResult(r);
+          addFlashCode(unit, r.code);
         } else {
           setState('flash-state', `No complete code (${r.reason || 'unclear'}, digits seen: ${r.digits.join(',') || 'none'}).`, 'bad');
         }
@@ -443,29 +294,22 @@
   };
 
   $('btn-flash-one').onclick = async () => {
+    const unit = curUnit();
     try {
       await flashBegin();
       timelineAdd(performance.now(), 'press');
       setState('flash-state', 'Pressed. Waiting for flashes…', 'busy');
       await flash.press();
       const r = await flash.collectCode();
-      if (r.code) {
-        setState('flash-state', `Read ${r.code}`, 'ok');
-        results.flash = results.flash || [];
-        if (!results.flash.includes(r.code)) addFlashResult(r);
-      } else {
-        setState('flash-state', `No complete code (${r.reason || 'unclear'}, digits: ${r.digits.join(',') || 'none'})`, 'bad');
-      }
+      if (r.code) { setState('flash-state', `Read ${r.code}`, 'ok'); addFlashCode(unit, r.code); }
+      else setState('flash-state', `No complete code (${r.reason || 'unclear'}, digits: ${r.digits.join(',') || 'none'})`, 'bad');
     } catch (e) {
       if (e.message !== 'aborted') setState('flash-state', `Error: ${e.message}`, 'bad');
     }
     await flashEnd();
   };
 
-  $('btn-flash-stop').onclick = async () => {
-    if (flash) flash.abort = true;
-    setState('flash-state', 'Stopped.');
-  };
+  $('btn-flash-stop').onclick = () => { if (flash) flash.abort = true; setState('flash-state', 'Stopped.'); };
 
   // ---------------------------------------------------------------- mode 3
   $('btn-mode3').onclick = async () => {
@@ -490,32 +334,118 @@
   };
   document.querySelectorAll('#mode3-list input').forEach((c) => { c.onchange = renderReport; });
 
+  // ---------------------------------------------------------------- D2 units
+  const D2_DEFAULT_OFF = new Set(['m44', 'msa', 'add']); // not on a petrol 10V
+  function renderUnitPicker() {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem('v850.d2units') || 'null'); } catch (_) {}
+    $('d2-units').innerHTML = ECUS.map((e) => {
+      const on = saved ? saved.includes(e.id) : !D2_DEFAULT_OFF.has(e.id);
+      return `<label><input type="checkbox" data-id="${e.id}" ${on ? 'checked' : ''}> ${esc(e.name)} <span class="muted">${hex(e.addr)}</span></label>`;
+    }).join('');
+    const save = () => localStorage.setItem('v850.d2units', JSON.stringify([...document.querySelectorAll('#d2-units input:checked')].map((c) => c.dataset.id)));
+    document.querySelectorAll('#d2-units input').forEach((c) => { c.onchange = save; });
+    $('btn-d2-all').onclick = () => { document.querySelectorAll('#d2-units input').forEach((c) => { c.checked = true; }); save(); };
+    $('btn-d2-none').onclick = () => { document.querySelectorAll('#d2-units input').forEach((c) => { c.checked = false; }); save(); };
+  }
+  renderUnitPicker();
+
+  function decodeD2(ecu, raw) {
+    const t = D2_DTC[hex(ecu.addr)] || {};
+    const e = t[hex(raw)];
+    return e ? { code: e[0], text: e[1] } : { code: `${ecu.mn}-???`, text: `unknown DTC ${hex(raw)}` };
+  }
+
+  $('btn-d2-scan').onclick = async () => {
+    const sel = ECUS.filter((e) => document.querySelector(`#d2-units input[data-id="${e.id}"]`).checked);
+    if (!sel.length) { setState('d2-state', 'Select at least one unit.', 'bad'); return; }
+    busy = 'd2';
+    d2Stop = false;
+    let fatal = false;
+    results.d2 = [];
+    renderD2();
+    refreshButtons();
+    const opts = { echo: $('opt-echo').value, keepAliveMs: num('opt-ka'), responseTimeoutMs: num('opt-rt') };
+    for (let i = 0; i < sel.length && !d2Stop; i++) {
+      const ecu = sel[i];
+      setState('d2-state', `${i + 1}/${sel.length}: waking ${ecu.name}…`, 'busy');
+      log('info', `--- D2 unit ${hex(ecu.addr)} ${ecu.name}`);
+      const r = { ecu, id: null, dtcs: null, error: null, absent: false };
+      session = new D2Session(transport, log, opts);
+      try {
+        await session.connect(ecu.addr);
+        try { r.id = await session.readId(); } catch (e) { log('warn', `ID: ${e.message}`); if (!session.connected) throw e; }
+        const d = await session.readDtcs();
+        if (d.negative !== null) r.error = `unit refused the request (7F ${hex(d.negative)})`;
+        else r.dtcs = d.raw.map((b) => Object.assign({ raw: b }, decodeD2(ecu, b)));
+        await session.disconnect();
+      } catch (e) {
+        if (e.code === 'NOSYNC') r.absent = true;
+        else r.error = e.message;
+        if (e.code === 'ECHO') { d2Stop = true; fatal = true; setState('d2-state', `${e.message} Stopping.`, 'bad'); }
+        try { await session.disconnect(); } catch (_) {}
+      }
+      session = null;
+      results.d2.push(r);
+      renderD2();
+      renderReport();
+    }
+    const answered = results.d2.filter((r) => !r.absent).length;
+    if (!fatal) {
+      setState('d2-state', d2Stop ? 'Stopped.'
+        : answered ? `Done. ${answered} of ${results.d2.length} unit(s) answered.`
+          : 'No unit answered. Is the pin selector on 7 and the ignition on? (Pre-\'96 cars have no D2 units.)', answered ? 'ok' : 'bad');
+    }
+    busy = null;
+    refreshButtons();
+  };
+  $('btn-d2-stop').onclick = () => { d2Stop = true; setState('d2-state', 'Stopping after the current unit…', 'busy'); };
+
+  function renderD2() {
+    if (!results.d2.length) { $('d2-result').innerHTML = ''; return; }
+    let h = '<table class="codes"><thead><tr><th>Unit</th><th>Result</th></tr></thead><tbody>';
+    for (const r of results.d2) {
+      let res;
+      if (r.absent) res = '<span class="muted">no answer (not fitted?)</span>';
+      else if (r.error) res = `<span class="bad">${esc(r.error)}</span>`;
+      else if (!r.dtcs.length) res = '<span class="ok">no stored faults</span>';
+      else res = r.dtcs.map((d) => `<div><b>${esc(d.code)}</b> ${esc(d.text)} <span class="guess">(raw ${hex(d.raw)})</span></div>`).join('');
+      const id = r.id ? `<div class="guess">ID ${esc(r.id.ascii || r.id.hex)}</div>` : '';
+      h += `<tr><td class="unitcell">${esc(r.ecu.name)}<div class="guess">${hex(r.ecu.addr)}</div>${id}</td><td>${res}</td></tr>`;
+    }
+    $('d2-result').innerHTML = h + '</tbody></table>';
+  }
+
   // ---------------------------------------------------------------- report
   function buildReport() {
     const L = [];
-    L.push('Volvo 850 Fenix 5.2 – fault code read');
+    L.push('Volvo 850 diagnostics report');
     L.push(`Date: ${new Date().toLocaleString()}`);
-    const k = results.kwp;
-    if (k) {
-      L.push('', `Serial (KWP71): address ${hex(k.addr)} @ ${k.baud} baud, key bytes ${hexs(k.keyBytes)}`);
-      k.ids.forEach((b, i) => L.push(`  ID ${i + 1}: ${b.ascii ? `"${b.ascii}"` : b.hex}`));
-      if (k.nak) L.push('  Fault request refused (NAK).');
-      else if (k.records && !k.records.length) L.push('  No stored faults.');
-      else if (k.records) k.records.forEach((r, i) => {
-        const g = guessFromRecord(r);
-        L.push(`  ${i + 1}. raw ${hexs(r)}${g.length ? `  maybe ${g.map((x) => `${x.code} ${x.text}`).join(' / ')}` : ''}`);
-      });
-    }
-    if (results.flash && results.flash.length) {
-      L.push('', 'Blink codes:');
-      for (const c of results.flash) L.push(`  ${c}  ${describe(c) || '(unknown)'}`);
+    let any = false;
+    for (const [unit, codes] of Object.entries(results.flash)) {
+      if (!codes.length) continue;
+      any = true;
+      L.push('', `Blink codes, ${UNITS[unit].name}:`);
+      for (const c of codes) L.push(`  ${c}  ${describe(c, unit) || '(unknown)'}`);
     }
     const ticked = [...document.querySelectorAll('#mode3-list input')];
     if (results.mode3 || ticked.some((c) => c.checked)) {
+      any = true;
       L.push('', 'Component test (mode 3):');
       for (const c of ticked) L.push(`  [${c.checked ? 'x' : ' '}] ${c.dataset.c}${c.checked ? ' works' : ''}`);
     }
-    if (!k && !(results.flash && results.flash.length) && !results.mode3) L.push('', 'No codes read yet.');
+    if (results.d2.length) {
+      any = true;
+      L.push('', 'D2 units (pin 7):');
+      for (const r of results.d2) {
+        const head = `  ${r.ecu.name} [${hex(r.ecu.addr)}]${r.id ? ` ID ${r.id.ascii || r.id.hex}` : ''}: `;
+        if (r.absent) L.push(`${head}no answer`);
+        else if (r.error) L.push(`${head}error: ${r.error}`);
+        else if (!r.dtcs.length) L.push(`${head}no stored faults`);
+        else { L.push(`${head}${r.dtcs.length} fault(s)`); for (const d of r.dtcs) L.push(`    ${d.code}  ${d.text}  (raw ${hex(d.raw)})`); }
+      }
+    }
+    if (!any) L.push('', 'No codes read yet.');
     return L.join('\n');
   }
   function renderReport() {
@@ -525,34 +455,66 @@
   }
   $('btn-copy-report').onclick = () => navigator.clipboard && navigator.clipboard.writeText(buildReport());
 
-  // ---------------------------------------------------------------- reference table
+  // ---------------------------------------------------------------- reference tables
+  const refTables = [
+    ...Object.entries(UNITS).map(([k, u]) => ({ key: `blink:${k}`, label: `Blink: ${u.name}`, rows: Object.entries(u.table) })),
+    ...ECUS.filter((e) => D2_DTC[hex(e.addr)]).map((e) => ({
+      key: `d2:${e.id}`, label: `D2: ${e.name}`,
+      rows: Object.entries(D2_DTC[hex(e.addr)]).map(([raw, [code, text]]) => [code, `${text} (raw ${raw})`]),
+    })),
+  ];
+  $('ref-unit').innerHTML = refTables.map((t) => `<option value="${t.key}">${esc(t.label)}</option>`).join('');
   function renderRef() {
+    const t = refTables.find((x) => x.key === $('ref-unit').value) || refTables[0];
     const f = $('ref-filter').value.trim().toLowerCase();
-    const rows = Object.entries(FENIX52)
-      .filter(([c, t]) => !f || c.includes(f) || t.toLowerCase().includes(f))
-      .map(([c, t]) => `<tr><td>${c}</td><td>${esc(t)}</td></tr>`).join('');
-    $('ref-table').tBodies[0].innerHTML = rows;
+    $('ref-table').tBodies[0].innerHTML = t.rows
+      .filter(([c, txt]) => !f || c.toLowerCase().includes(f) || txt.toLowerCase().includes(f))
+      .map(([c, txt]) => `<tr><td>${esc(c)}</td><td>${esc(txt)}</td></tr>`).join('');
   }
   $('ref-filter').oninput = renderRef;
+  $('ref-unit').onchange = renderRef;
   renderRef();
 
   // ---------------------------------------------------------------- persist settings
-  const persistIds = ['kwp-addr', 'kwp-baud', 'flash-mode', 'opt-addrs', 'opt-bauds', 'opt-echo', 'opt-kb2', 'opt-ibt', 'opt-ka', 'opt-rec',
-    'opt-lat', 'opt-m3press', 'opt-m3gap', 'opt-press', 'opt-gap', 'opt-end', 'opt-merge'];
+  const persistIds = ['flash-unit', 'flash-mode', 'opt-echo', 'opt-ka', 'opt-rt', 'opt-lat', 'opt-m3press', 'opt-m3gap',
+    'opt-press', 'opt-gap', 'opt-end', 'opt-merge'];
   try {
-    const saved = JSON.parse(localStorage.getItem('v850.settings') || '{}');
+    const saved = JSON.parse(localStorage.getItem('v850.settings2') || '{}');
     for (const id of persistIds) if (saved[id] !== undefined) $(id).value = saved[id];
   } catch (_) {}
   for (const id of persistIds) $(id).addEventListener('change', () => {
     const s = {};
     for (const i of persistIds) s[i] = $(i).value;
-    localStorage.setItem('v850.settings', JSON.stringify(s));
+    localStorage.setItem('v850.settings2', JSON.stringify(s));
   });
   // clamp the press duration – never anywhere near the 5 s erase threshold
   for (const [id, def] of [['opt-press', 1500], ['opt-m3press', 1200]]) {
     $(id).addEventListener('change', () => { $(id).value = Math.min(2500, Math.max(1000, num(id) || def)); });
   }
   $('opt-m3gap').addEventListener('change', () => { $('opt-m3gap').value = Math.min(2500, Math.max(1100, num('opt-m3gap') || 1500)); });
+
+  // ---------------------------------------------------------------- offline / install (PWA)
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('sw.js').then((reg) => {
+      log('info', 'offline cache: service worker registered');
+      return navigator.serviceWorker.ready;
+    }).then(() => { $('offline').hidden = false; })
+      .catch((e) => log('warn', `offline cache unavailable: ${e.message}`));
+  }
+  let installPrompt = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installPrompt = e;
+    $('btn-install').hidden = false;
+  });
+  $('btn-install').onclick = async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    await installPrompt.userChoice;
+    installPrompt = null;
+    $('btn-install').hidden = true;
+  };
+  window.addEventListener('appinstalled', () => { $('btn-install').hidden = true; });
 
   window.addEventListener('beforeunload', () => { if (transport) transport.close(); });
   refreshButtons();

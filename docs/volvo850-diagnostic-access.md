@@ -64,20 +64,11 @@ echo -n 3-2:1.0 | sudo tee /sys/bus/usb/drivers/ftdi_sio/bind    # (or just repl
 
 Both changes are undone by replugging the dongle.
 
-## FTDI latency timer (important for KWP71)
+## FTDI latency timer
 
-Only matters for the serial KWP71 mode. Blink codes are slow (flashes of ~0.5 s) and work with
-the default 16 ms. With WebUSB the app sets the latency itself (default 2 ms).
-
-KWP71 expects each byte to be answered with its complement within ~50 ms. FTDI chips buffer
-received bytes for up to **16 ms** by default. That usually still works, but setting the
-latency to 1 ms gives a much better margin:
-
-* Linux: `echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer`
-  (resets when the dongle is replugged)
-* Windows: Device Manager → Ports → USB Serial Port → Properties → Port Settings → Advanced →
-  **Latency Timer (msec) = 1**
-* macOS: the Apple FTDI driver doesn't expose it. Use a different OS if serial mode is unreliable.
+Not critical for anything the app does now. Blink codes are slow, and D2 is message-based
+(no byte-by-byte handshake). With WebUSB the app sets it to 2 ms anyway. On desktop Linux it
+can be lowered with `echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer`.
 
 ## Linux permissions
 

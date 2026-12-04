@@ -133,3 +133,14 @@ ul.components input { width: 1.1rem; height: 1.1rem; vertical-align: -0.2rem; ma
   .card { padding: 0.8rem; }
   button { padding: 0.6rem 0.8rem; }
 }
+.row.right { margin: 0; justify-content: flex-end; }
+.unitgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 0.2rem 1rem; margin: 0.4rem 0; font-size: 0.92rem; }
+.unitgrid label { display: flex; gap: 0.4rem; align-items: center; padding: 0.2rem 0; }
+.unitgrid input { width: 1.1rem; height: 1.1rem; }
+button.linkish { background: none; border: none; color: var(--accent); padding: 0.3rem 0.4rem; text-decoration: underline; }
+.form label.grow { flex: 1; min-width: 200px; }
+.form label.grow input { width: 100%; }
+table.codes .ok { color: var(--ok); } table.codes .bad { color: var(--bad); }
+td.unitcell { min-width: 9rem; }
+.hint a { color: var(--accent); }
+td.unitcell { white-space: normal; font-family: inherit; }

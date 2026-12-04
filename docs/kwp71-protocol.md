@@ -1,5 +1,9 @@
 # KWP71 – protocol notes (paraphrased)
 
+> **Status:** kept for reference only. The Fenix 5.2 in the 850 10V turned out to support only
+> blink codes, and the app no longer contains a KWP71 client (see git history). The serial
+> protocol on the 850's pin 7 is D2, described in [d2-protocol.md](d2-protocol.md).
+
 KWP71 ("Keyword Protocol 71") is the Bosch K-line protocol used by early-90s ECUs. Volvo
 calls this kind of link "non-standardised serial communication". The 850's Fenix 5.2,
 Motronic 4.3 and LH3.2/EZ129K use it, as do the 960's Motronic 1.8 and the early Motronic 4.4

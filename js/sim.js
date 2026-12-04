@@ -1,7 +1,7 @@
 /*
- * Simulated KKL adapter + Fenix-5.2-like ECU, for trying the UI without a car
- * and for the node tests. Behaviour follows docs/kwp71-protocol.md; the real
- * ECU's address/baud/DTC encoding are unknown, so they are parameters here.
+ * Simulated KKL adapter + car: the Fenix 5.2 engine ECU's blink codes and
+ * mode 3 test (on its own pin in reality), and a few D2 units (pin 7).
+ * The simulator ignores pins: everything shares one virtual line.
  */
 (function (root) {
   'use strict';
@@ -12,16 +12,14 @@
   class SimTransport {
     constructor(cfg) {
       this.cfg = Object.assign({
-        address: 0x10,
-        baud: 12700,
         echo: true,
-        idBlocks: [
-          { title: 0xF6, data: Array.from('3135931801', (c) => c.charCodeAt(0)) },
-          { title: 0xF6, data: [0x00, 0x00] },
-          { title: 0xF6, data: Array.from('0261203553', (c) => c.charCodeAt(0)) },
-        ],
-        // 5-byte records; first byte is the (unknown-encoding) fault number
-        dtcRecords: [[0x7B, 0x01, 0x00, 0x05, 0x00], [0xE8, 0x00, 0x00, 0x01, 0x00]],
+        // D2 units on the K-line (pin 7): address -> {id, dtcs (raw bytes)}
+        d2Units: {
+          0x01: { id: '9140773', dtcs: [] },
+          0x51: { id: '9148437', dtcs: [0x02, 0x05] },
+          0x58: { id: '9162943', dtcs: [0x0D] },
+          0x6E: { id: '9442530', dtcs: [], busy: true },
+        },
         flashCodes: ['1-2-3', '2-3-2'],
         flashOnMs: 400, flashOffMs: 600, digitPauseMs: 3000,
         log: null,
@@ -35,8 +33,6 @@
       this.low = false;          // tester holds line low (break)
       this.ecuLow = false;       // ECU holds line low (flashing)
       this.seq = null;           // current 5-baud / press sequence
-      this.inbox = [];           // bytes tester -> ECU
-      this.inboxWaiter = null;
       this.session = false;
       this.flashIdx = 0;
       this.flashing = false;
@@ -177,94 +173,68 @@
       this.flashing = false;
     }
 
-    // ---- KWP71 ECU ----------------------------------------------------------
+    // ---- D2 (KWP D3 B0) units -------------------------------------------------
     async _onAddress(addr) {
-      if (addr !== this.cfg.address) { this._log(`address ${addr.toString(16)} not mine`); return; }
-      await sleep(100);
-      if (this.baud !== this.cfg.baud) {
-        this._log(`tester is at ${this.baud} baud, ECU talks ${this.cfg.baud}: sending garbage`);
+      const unit = this.cfg.d2Units[addr];
+      if (!unit) { this._log(`address ${addr.toString(16)}: nobody home`); return; }
+      await sleep(60);
+      if (this.baud !== 10400) {
+        this._log(`tester at ${this.baud} baud, D2 talks 10400: garbage`);
         this._push(0xE6); await sleep(3); this._push(0x00);
         return;
       }
-      for (const b of [0x55, 0xAB, 0x02]) { this._push(b); await sleep(4); }
-      const kb2c = await new Promise((resolve) => {
+      for (const b of [0x55, 0xD3, 0xB0]) { this._push(b); await sleep(5); }
+      const c = await new Promise((resolve) => {
         const timer = setTimeout(() => { this.awaitKb2 = null; resolve(null); }, 300);
         this.awaitKb2 = (b) => { clearTimeout(timer); this.awaitKb2 = null; resolve(b); };
       });
-      if (kb2c !== 0xFD) { this._log(`bad/missing KB2 complement: ${kb2c}`); return; }
-      this._log('session started');
-      this.session = true;
-      this.counter = 0;
-      this._ecuSession().catch((e) => { this._log(`session ended: ${e.message}`); this.session = false; });
+      if (c !== 0x4F) { this._log(`bad/missing ~B0: ${c}`); return; }
+      await sleep(30);
+      this._push(~addr & 0xFF);
+      this._log(`D2 session with ${addr.toString(16)}`);
+      this.session = { addr, unit, buf: [] };
+      this._armTimeout();
+    }
+
+    _armTimeout() {
+      clearTimeout(this.sessTimer);
+      this.sessTimer = setTimeout(() => { this._log('D2 session timed out'); this.session = false; }, 5000);
     }
 
     _ecuRx(b) {
-      if (this.inboxWaiter) { const w = this.inboxWaiter; this.inboxWaiter = null; clearTimeout(w.timer); w.resolve(b); }
-      else this.inbox.push(b);
-    }
-    _ecuRead(timeout) {
-      if (this.inbox.length) return Promise.resolve(this.inbox.shift());
-      return new Promise((resolve, reject) => {
-        const w = { resolve, timer: null };
-        w.timer = setTimeout(() => { if (this.inboxWaiter === w) this.inboxWaiter = null; reject(new Error('ECU timeout')); }, timeout);
-        this.inboxWaiter = w;
-      });
-    }
-
-    async _ecuSendBlock(title, data) {
-      await sleep(5);
-      this.counter = (this.counter + 1) & 0xFF;
-      const blk = [data.length + 3, this.counter, title, ...data, 0x03];
-      for (let i = 0; i < blk.length; i++) {
-        await sleep(1);
-        this._push(blk[i]);
-        if (i === blk.length - 1) break;
-        const c = await this._ecuRead(200);
-        if (c !== (~blk[i] & 0xFF)) throw new Error(`bad complement ${c} for ${blk[i]}`);
-      }
+      const s = this.session;
+      s.buf.push(b);
+      const n = s.buf[0] & 0x3F;
+      if (s.buf.length < n + 3) return;
+      const f = s.buf; s.buf = [];
+      const cs = f.slice(0, -1).reduce((a, x) => a + x, 0) & 0xFF;
+      if (cs !== f[f.length - 1] || f[1] !== s.addr) { this._log('bad frame ignored'); return; }
+      this._armTimeout();
+      this._d2Handle(f.slice(3, -1)).catch((e) => this._log(e.message));
     }
 
-    async _ecuRecvBlock(timeout) {
-      const len = await this._ecuRead(timeout);
-      const blk = [len];
-      await sleep(1); this._push(~len & 0xFF);
-      for (let i = 1; i <= len; i++) {
-        const b = await this._ecuRead(200);
-        blk.push(b);
-        if (i === len) break;
-        await sleep(1); this._push(~b & 0xFF);
-      }
-      this.counter = blk[1];
-      return { title: blk[2], data: blk.slice(3, -1) };
+    async _d2Send(data) {
+      await sleep(25);
+      const f = [0x80 + data.length + 1, 0x13, this.session.addr, ...data];
+      f.push(f.reduce((a, x) => a + x, 0) & 0xFF);
+      for (const b of f) { this._push(b); await sleep(1); }
     }
 
-    async _ecuSendTelegram(blocks) {
-      for (const b of blocks) {
-        await this._ecuSendBlock(b.title, b.data);
-        const r = await this._ecuRecvBlock(1100);
-        if (r.title !== 0x09) throw new Error('tester did not ACK');
+    async _d2Handle(req) {
+      const u = this.session.unit;
+      const sid = req[0];
+      if (sid === 0xA1) return this._d2Send([0xE1]);
+      if (sid === 0xA0) { await this._d2Send([0xE0]); this.session = false; clearTimeout(this.sessTimer); return; }
+      if (sid === 0xB9 && req[1] === 0xF0) return this._d2Send([0xF9, 0xF0, ...Array.from(u.id || '9148123', (c) => c.charCodeAt(0))]);
+      if (sid === 0xAE && req[1] === 0x01) {
+        const d = u.dtcs || [];
+        if (u.busy) await this._d2Send([0x7E, 0xAE, 0x23]);
+        if (!d.length) return this._d2Send([0xEE, 0x01]);
+        for (let i = 0; i < d.length; i += 12) await this._d2Send([0xEE, 0x01, ...d.slice(i, i + 12)]);
+        return;
       }
-      await this._ecuSendBlock(0x09, []);
-    }
-
-    async _ecuSession() {
-      await this._ecuSendTelegram(this.cfg.idBlocks);
-      for (;;) {
-        const req = await this._ecuRecvBlock(1100); // tester silence > 1.1 s ends session
-        if (!this.session) return;
-        if (req.title === 0x09) { await this._ecuSendBlock(0x09, []); continue; }
-        if (req.title === 0x07) {
-          const recs = this.cfg.dtcRecords;
-          const blocks = [];
-          if (!recs.length) blocks.push({ title: 0xFC, data: [0x00] });
-          for (let i = 0; i < recs.length; i += 2) blocks.push({ title: 0xFC, data: [].concat(...recs.slice(i, i + 2)) });
-          await this._ecuSendTelegram(blocks);
-          continue;
-        }
-        if (req.title === 0x08) { await this._ecuSendTelegram([{ title: 0xFB, data: [0x01, req.data[0] || 0] }]); continue; }
-        this._log(`unsupported title ${req.title.toString(16)} -> NAK`);
-        await this._ecuSendBlock(0x0A, []);
-      }
+      this._log(`D2 service ${sid.toString(16)} not supported -> 7F`);
+      return this._d2Send([0x7F, sid, 0x11]);
     }
   }
 

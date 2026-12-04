@@ -2,10 +2,11 @@
 'use strict';
 const assert = require('assert');
 const path = require('path');
-const { Kwp71Session, splitDtcRecords, describeIdBlocks, KwpError } = require(path.join(__dirname, '../js/kwp71.js'));
+const { D2Session, ECUS } = require(path.join(__dirname, '../js/d2.js'));
+const { D2_DTC } = require(path.join(__dirname, '../js/d2codes.js'));
 const { SimTransport } = require(path.join(__dirname, '../js/sim.js'));
 const { eventsToFlashes, flashesToDigits, digitsToCode, FlashReader } = require(path.join(__dirname, '../js/flash.js'));
-const { guessFromRecord, describe } = require(path.join(__dirname, '../js/codes.js'));
+const { describe, UNITS } = require(path.join(__dirname, '../js/codes.js'));
 
 const verbose = process.argv.includes('-v');
 const log = (k, m) => { if (verbose) console.log(`  [${k}] ${m}`); };
@@ -27,58 +28,70 @@ test('flash decoding: 1-2-3 with jittered events', () => {
   assert.strictEqual(digitsToCode([1, 2]), null);
 });
 
-test('code table + guesses', () => {
+test('service worker precaches every asset index.html references', () => {
+  const fs = require('fs');
+  const root = path.join(__dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
+  const refs = [...html.matchAll(/(?:src|href)="([^"#:]+)"/g)].map((m) => m[1]).filter((r) => !r.startsWith('http'));
+  const man = JSON.parse(fs.readFileSync(path.join(root, 'manifest.webmanifest'), 'utf8'));
+  for (const r of [...refs, ...man.icons.map((i) => i.src)]) {
+    assert.ok(sw.includes(`'${r}'`), `sw.js does not precache ${r}`);
+    assert.ok(fs.existsSync(path.join(root, r)), `missing file ${r}`);
+  }
+});
+
+test('code tables', () => {
   assert.strictEqual(describe('1-2-3'), 'Coolant temperature sensor signal absent or faulty');
-  const g = guessFromRecord([0x7B, 0, 0, 0, 0]); // 123 decimal
-  assert.ok(g.some((x) => x.code === '1-2-3'));
-  assert.deepStrictEqual(splitDtcRecords([0x00], 5), []);
-  assert.deepStrictEqual(splitDtcRecords([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 5).length, 2);
+  assert.strictEqual(describe('1-1-2', 'cruise'), 'Abnormal speed signal');
+  assert.ok(UNITS.engine.mode3 && !UNITS.ecc.mode3);
+  assert.deepStrictEqual(D2_DTC['51']['02'][0], 'CI-221');
+  for (const e of ECUS) assert.ok(e.addr <= 0x7F);
 });
 
-test('KWP71: connect, ID blocks, read DTCs, keep-alive (echo on)', async () => {
+test('D2: COMBI – connect, ID, DTCs (echo adapter), polite stop', async () => {
   const sim = new SimTransport({ log });
-  const s = new Kwp71Session(sim, log);
-  const r = await s.connect(0x10, 12700);
-  assert.deepStrictEqual(r.keyBytes, [0xAB, 0x02]);
-  assert.strictEqual(r.idBlocks.length, 3);
-  assert.strictEqual(describeIdBlocks(r.idBlocks)[0].ascii, '3135931801');
-  assert.strictEqual(s.echo, true);
-  await sleep(1600); // let some keep-alives run
-  assert.ok(s.connected, 'still connected after keep-alives');
+  const s = new D2Session(sim, log);
+  const r = await s.connect(0x51);
+  assert.deepStrictEqual(r.keyBytes, [0xD3, 0xB0]);
+  assert.strictEqual(s.w.echo, true);
+  const id = await s.readId();
+  assert.strictEqual(id.ascii, '9148437');
   const d = await s.readDtcs();
-  assert.strictEqual(d.nak, false);
-  const recs = splitDtcRecords(d.bytes, 5);
-  assert.deepStrictEqual(recs, [[0x7B, 0x01, 0x00, 0x05, 0x00], [0xE8, 0x00, 0x00, 0x01, 0x00]]);
-  const adc = await s.readAdc(3);
-  assert.deepStrictEqual(adc, [0x01, 0x03]);
+  assert.deepStrictEqual(d.raw, [0x02, 0x05]);
   await s.disconnect();
-  await sleep(300);
-  assert.strictEqual(sim.session, false, 'ECU dropped the session after silence');
+  assert.strictEqual(sim.session, false, 'ECU ended session on A0');
 });
 
-test('KWP71: adapter without echo, no DTCs', async () => {
-  const sim = new SimTransport({ log, echo: false, dtcRecords: [], baud: 9600 });
-  const s = new Kwp71Session(sim, log);
-  await s.connect(0x10, 9600);
-  assert.strictEqual(s.echo, false);
+test('D2: keep-alive holds the session, busy response skipped, empty DTC list', async () => {
+  const sim = new SimTransport({ log, echo: false });
+  const s = new D2Session(sim, log, { keepAliveMs: 800 });
+  await s.connect(0x6E);
+  await sleep(6000); // > ECU's 5 s timeout, only keep-alives keep it open
+  assert.ok(s.connected && sim.session, 'still connected');
   const d = await s.readDtcs();
-  assert.deepStrictEqual(splitDtcRecords(d.bytes, 5), []);
+  assert.deepStrictEqual(d.raw, []);
   await s.disconnect();
 });
 
-test('KWP71: wrong baud -> BADSYNC, wrong address -> NOSYNC', async () => {
-  const sim = new SimTransport({ log, baud: 12700 });
-  const s = new Kwp71Session(sim, log);
-  await assert.rejects(s.connect(0x10, 9600), (e) => e instanceof KwpError && e.code === 'BADSYNC');
-  await sleep(500);
-  await assert.rejects(s.connect(0x11, 12700), (e) => e instanceof KwpError && e.code === 'NOSYNC');
+test('D2: more than 12 DTCs arrive in several frames', async () => {
+  const many = Array.from({ length: 15 }, (_, i) => i + 1);
+  const sim = new SimTransport({ log, d2Units: { 0x58: { dtcs: many } } });
+  const s = new D2Session(sim, log);
+  await s.connect(0x58);
+  const d = await s.readDtcs();
+  assert.deepStrictEqual(d.raw, many);
+  await s.disconnect();
 });
 
-test('KWP71: refuses to send clear-DTC', async () => {
+test('D2: absent unit -> NOSYNC; refuses clear-DTC / actuator services', async () => {
   const sim = new SimTransport({ log });
-  const s = new Kwp71Session(sim, log);
-  await assert.rejects(s._sendBlock(0x05, []), (e) => e.code === 'POLICY');
-  await assert.rejects(s._sendBlock(0x02, [1, 2, 3]), (e) => e.code === 'POLICY');
+  const s = new D2Session(sim, log);
+  await assert.rejects(s.connect(0x2D), (e) => e.code === 'NOSYNC');
+  await s.connect(0x01);
+  for (const sid of [0xAF, 0xB0, 0xB2]) {
+    await assert.rejects(s._request([sid, 0x01]), (e) => e.code === 'POLICY');
+  }
 });
 
 test('flash reader against simulator: press -> 1-2-3 (active + passive)', async () => {

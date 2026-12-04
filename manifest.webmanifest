@@ -1,0 +1,16 @@
+{
+  "name": "Volvo 850 diagnostics",
+  "short_name": "850 Diag",
+  "description": "Read Volvo 850 fault codes with a K-line dongle: Fenix 5.2 blink codes, component test, D2 units on pin 7.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f5f7",
+  "theme_color": "#1f5fbf",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
