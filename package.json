@@ -1,0 +1,9 @@
+{
+  "name": "v850-diag",
+  "private": true,
+  "description": "Web Serial reader for Volvo 850 Fenix 5.2 fault codes (KWP71 + blink codes)",
+  "scripts": {
+    "test": "node tests/run.js",
+    "serve": "python3 -m http.server 8000"
+  }
+}

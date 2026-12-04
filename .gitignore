@@ -1,0 +1,4 @@
+node_modules/
+*.log
+# third-party PDFs: kept locally, linked from docs/README.md instead of redistributed
+docs/original/

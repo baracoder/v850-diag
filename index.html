@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Volvo 850 Fenix 5.2 – fault code reader</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>Volvo 850 <span class="muted">·</span> Fenix 5.2 fault code reader</h1>
+    <p class="sub">Blink-code reader and component test over a K-line dongle. It never clears codes or writes to the ECU.</p>
+  </div>
+  <div id="status" class="pill">No adapter</div>
+</header>
+
+<div id="no-serial" class="banner warn" hidden>
+  <b>Neither Web Serial nor WebUSB is available in this browser.</b> Use Chrome (desktop or Android), Edge or Opera,
+  over https (e.g. GitHub Pages), <code>http://localhost</code> or <code>file://</code> (desktop only). The simulator works anywhere.
+</div>
+
+<main>
+  <section class="card" id="card-adapter">
+    <h2><span class="num">1</span> Adapter</h2>
+    <div class="row">
+      <button id="btn-port" class="primary">Select adapter (Web Serial)…</button>
+      <button id="btn-usb">Select adapter (WebUSB / Android)…</button>
+      <button id="btn-sim">Use simulator</button>
+      <button id="btn-release" hidden>Release port</button>
+      <span id="port-name" class="muted"></span>
+    </div>
+    <div id="adapter-state" class="state"></div>
+    <ul class="checklist">
+      <li>Dongle pin selector set to <b>3</b> ('96–'97 OBD socket). On '93–'95 cars, use diagnostic unit A socket <b>A2</b>.</li>
+      <li>Ignition <b>on</b> (key position II), engine <b>off</b>. Don't leave the diagnostic box's own flying lead in A2 at the same time.</li>
+      <li><b>Android phone:</b> plug the dongle in with a USB-OTG adapter and use the <b>WebUSB</b> button. <b>Desktop:</b> use Web Serial
+        (Linux: user in group <code>dialout</code>).</li>
+    </ul>
+  </section>
+
+  <div class="grid2">
+    <section class="card" id="card-flash">
+      <h2><span class="num">2</span> Blink codes (mode 1)</h2>
+      <p class="hint">Does what the button on the diagnostic box does: holds the line low for 1.5 s, then decodes the
+        ECU's flashes. Repeats until the list wraps around. Long presses (&gt; 5 s, which erase codes) can't happen here, because
+        presses are capped at 2.5 s.</p>
+      <div class="form">
+        <label>Detection
+          <select id="flash-mode">
+            <option value="auto">Auto</option>
+            <option value="active">Active (echo sampling)</option>
+            <option value="passive">Passive (break detect)</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <button id="btn-flash-all" class="primary" disabled>Read all blink codes</button>
+        <button id="btn-flash-one" disabled>Single press</button>
+        <button id="btn-flash-stop" disabled>Stop</button>
+      </div>
+      <div class="flashview">
+        <div id="led" class="led" title="ECU flash indicator"></div>
+        <div id="flash-live" class="flash-live">–</div>
+      </div>
+      <div id="flash-timeline" class="timeline" aria-label="flash timeline"></div>
+      <div id="flash-state" class="state"></div>
+      <div id="flash-result"></div>
+    </section>
+    <section class="card" id="card-mode3">
+      <h2><span class="num">3</span> Component test (mode 3)</h2>
+      <p class="hint">Presses the button 3 times (1.2 s each, 1.5 s apart). The ECU then switches the components on one after another.
+        No code is shown. <b>Listen and feel</b>, and tick what works.</p>
+      <div class="badbox small">Ignition <b>on</b>, engine <b>off</b>. Keep hands away from the radiator fan. Injectors
+        open briefly. Switch the <b>ignition off</b> to end the test. For a clean start, cycle the ignition off/on after reading blink codes.</div>
+      <div class="row">
+        <button id="btn-mode3" class="primary" disabled>Start component test</button>
+        <span id="mode3-presses" class="muted"></span>
+      </div>
+      <div id="mode3-state" class="state"></div>
+      <ul class="components" id="mode3-list">
+        <li><label><input type="checkbox" data-c="Radiator fan"> <b>Radiator fan</b>: runs (low, then high speed)</label></li>
+        <li><label><input type="checkbox" data-c="Injectors"> <b>Injectors</b>: rapid clicking (stethoscope or finger on the rail)</label></li>
+        <li><label><input type="checkbox" data-c="Idle air control valve"> <b>Idle air control valve</b>: buzz / vibration</label></li>
+        <li><label><input type="checkbox" data-c="EVAP purge valve"> <b>EVAP purge (carbon canister) valve</b>: clicking</label></li>
+        <li><label><input type="checkbox" data-c="Fuel pump"> <b>Fuel pump</b>: hum from the tank (if included)</label></li>
+      </ul>
+    </section>
+  </div>
+
+  <section class="card" id="card-report">
+    <h2><span class="num">4</span> Report</h2>
+    <div id="report" class="report muted">No codes read yet.</div>
+    <div class="row">
+      <button id="btn-copy-report">Copy report</button>
+      <button id="btn-dl-log">Download log</button>
+    </div>
+  </section>
+
+  <details class="card" id="card-kwp">
+    <summary><h2>Experimental: serial read (KWP71)</h2></summary>
+    <p class="hint">Wakes the ECU with a 5-baud address, then requests stored faults. Probably <b>not supported by the Fenix 5.2</b>
+      (it seems to only do blink codes). Kept for other KWP71 ECUs (e.g. Motronic 4.3). <b>Auto-scan</b> tries address 0x10 at common baud rates.</p>
+    <div class="form">
+      <label>Address <input id="kwp-addr" value="0x10" size="6" spellcheck="false"></label>
+      <label>Baud
+        <select id="kwp-baud">
+          <option value="scan">Auto-scan</option>
+          <option>12700</option><option>9600</option><option>4800</option><option>10400</option>
+        </select>
+      </label>
+    </div>
+    <div class="row">
+      <button id="btn-kwp-read" class="primary" disabled>Connect &amp; read faults</button>
+      <button id="btn-kwp-again" disabled>Read again</button>
+      <button id="btn-kwp-stop" disabled>Disconnect</button>
+    </div>
+    <div id="kwp-state" class="state"></div>
+    <div id="kwp-result"></div>
+  </details>
+
+  <details class="card" id="card-ref">
+    <summary><h2>Fenix 5.2 code reference</h2></summary>
+    <input id="ref-filter" placeholder="Filter, e.g. 2-3 or lambda" spellcheck="false">
+    <table class="codes" id="ref-table"><thead><tr><th>Code</th><th>Meaning</th></tr></thead><tbody></tbody></table>
+  </details>
+
+  <details class="card" id="card-adv">
+    <summary><h2>Advanced settings</h2></summary>
+    <div class="form wrap">
+      <fieldset><legend>KWP71</legend>
+        <label>Scan addresses <input id="opt-addrs" value="0x10" spellcheck="false"></label>
+        <label>Scan bauds <input id="opt-bauds" value="12700 9600 4800 10400" spellcheck="false"></label>
+        <label>Adapter echo <select id="opt-echo"><option value="auto">auto</option><option value="on">on</option><option value="off">off</option></select></label>
+        <label>~KB2 delay ms <input id="opt-kb2" type="number" value="30" min="5" max="60"></label>
+        <label>Byte timeout ms <input id="opt-ibt" type="number" value="150" min="40" max="1000"></label>
+        <label>USB latency ms (WebUSB) <input id="opt-lat" type="number" value="2" min="1" max="255"></label>
+        <label>Keep-alive ms <input id="opt-ka" type="number" value="500" min="200" max="900"></label>
+        <label>DTC record bytes <input id="opt-rec" type="number" value="5" min="1" max="16"></label>
+      </fieldset>
+      <fieldset><legend>Blink codes</legend>
+        <label>Press ms (1000–2500) <input id="opt-press" type="number" value="1500" min="1000" max="2500"></label>
+        <label>Mode 3 press ms <input id="opt-m3press" type="number" value="1200" min="1000" max="2500"></label>
+        <label>Mode 3 gap ms (1100–2500) <input id="opt-m3gap" type="number" value="1500" min="1100" max="2500"></label>
+        <label>Digit gap ms <input id="opt-gap" type="number" value="2000" min="800" max="5000"></label>
+        <label>End-of-code gap ms <input id="opt-end" type="number" value="4500" min="2000" max="10000"></label>
+        <label>Merge events ms <input id="opt-merge" type="number" value="400" min="50" max="800"></label>
+      </fieldset>
+      <fieldset><legend>Simulator ECU</legend>
+        <label>Address <input id="sim-addr" value="0x10"></label>
+        <label>Baud <input id="sim-baud" value="12700"></label>
+        <label>Blink codes <input id="sim-codes" value="1-2-3 2-3-2"></label>
+        <label>Adapter echo <select id="sim-echo"><option value="1">yes</option><option value="0">no</option></select></label>
+      </fieldset>
+    </div>
+  </details>
+
+  <details class="card" id="card-log" open>
+    <summary><h2>Log</h2></summary>
+    <div class="row"><label class="inline"><input type="checkbox" id="log-bytes" checked> show protocol bytes</label>
+      <button id="btn-clear-log">Clear</button></div>
+    <pre id="log" class="log"></pre>
+  </details>
+</main>
+
+<footer>
+  Protocol notes and sources: <a href="docs/README.md">docs/</a>. Use at your own risk. Tested against the built-in simulator.
+</footer>
+
+<script src="js/serial.js"></script>
+<script src="js/usbftdi.js"></script>
+<script src="js/kwp71.js"></script>
+<script src="js/flash.js"></script>
+<script src="js/codes.js"></script>
+<script src="js/sim.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
